@@ -43,9 +43,11 @@ locked-in gains and refuse variance:
 
 ## Files
 
-- `main.py` — sandbox entrypoint; copies `PREDICTED.json` from
-  `/bot` (falling back to the working directory) to
-  `/output/PREDICTED.json`, byte for byte. Standard library only.
+- `main.py` — sandbox entrypoint; validates the bind receipt
+  (handle, `mf1:` order nonce, signed receipt), then copies
+  `PREDICTED.json` from `/bot` (falling back to the working
+  directory) to `/output/PREDICTED.json`, byte for byte.
+  Standard library only.
 - `bot.py` — the live desk described above. Runs on the entrant's
   own machine against `https://api.predicted.gg`.
 - `bind.py` — bind-by-receipt helper: derives the deterministic
