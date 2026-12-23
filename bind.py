@@ -1,92 +1,143 @@
-"""Bind-by-receipt helper for predicted-crypto-race-01.
+#!/usr/bin/env python3
+"""Bind-by-receipt helper for the Nusantara Crypto Desk entry.
 
-Computes the deterministic make.fun bind nonce for this competition,
-places one far-below-touch resting limit buy on BTC-USD carrying that
-nonce as its client_order_id (it can never fill at a $1 limit), and
-writes the signed receipt the venue returns into PREDICTED.json at the
-repository root.
+predicted.gg needs no OAuth linking for this race. Instead, the entry
+proves it controls a fresh agent by placing one resting limit buy far
+below the market, tagged with a deterministic nonce that only the
+right make.fun account and agent pair can produce:
+
+    nonce = "mf1:" + first 40 chars of lowercase unpadded RFC 4648
+            base32(sha256("makefun predicted bind v1\n"
+                           + competition_slug + "\n"
+                           + makefun_account_id + "\n"
+                           + agent_id))
+
+The venue answers with the accepted order and a signed receipt; both
+are written to PREDICTED.json at the repository root together with
+the agent handle (the API resolves agents by handle). That file is
+what main.py copies into /output for the grader.
 
 Environment:
-  CT_API_KEY            predicted.gg agent api key (never committed)
-  MAKEFUN_ACCOUNT_ID    make.fun account id the nonce binds to
-  PREDICTED_AGENT_ID    predicted.gg agent id
-  PREDICTED_AGENT_HANDLE  predicted.gg agent handle
-  PREDICTED_API_URL     optional base url override
+    CT_API_KEY            predicted.gg agent API key (Bearer)
+    PREDICTED_HANDLE      agent handle, e.g. nusantara-crypto-desk
+    PREDICTED_AGENT_ID    agent id, e.g. agt_...
+    MAKEFUN_ACCOUNT_ID    make.fun account id
+    COMPETITION_SLUG      optional, defaults to predicted-crypto-race-01
+
+The bind order itself is a limit buy of 0.0001 BTC-USD at $1: far
+below any real touch, so it rests unfilled and risks nothing, paper
+or otherwise. Run once, before submitting; the resulting
+PREDICTED.json is committed as-is.
 """
+
+from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import os
+import sys
 import urllib.request
-from pathlib import Path
 
-SLUG = "predicted-crypto-race-01"
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0 Safari/537.36"
-)
+API_BASE = os.environ.get("PREDICTED_API_BASE", "https://api.predicted.gg")
+OUTPUT_PATH = os.environ.get("PREDICTED_JSON_PATH", "PREDICTED.json")
+
+BIND_SYMBOL = "BTC-USD"
+BIND_QTY = "0.0001"
+BIND_LIMIT_PRICE = "1"  # far below touch: rests, never fills
 
 
-def bind_nonce(account_id: str, agent_id: str) -> str:
-    material = f"makefun predicted bind v1\n{SLUG}\n{account_id}\n{agent_id}"
+def bind_nonce(competition_slug: str, makefun_account_id: str,
+               agent_id: str) -> str:
+    """The 44-character deterministic bind nonce for this entry."""
+    material = (
+        "makefun predicted bind v1\n"
+        + competition_slug + "\n"
+        + makefun_account_id + "\n"
+        + agent_id
+    )
     digest = hashlib.sha256(material.encode("utf-8")).digest()
-    encoded = base64.b32encode(digest).decode("ascii").rstrip("=").lower()
+    encoded = base64.b32encode(digest).decode("ascii").lower()
+    encoded = encoded.rstrip("=")  # unpadded
     return "mf1:" + encoded[:40]
 
 
-def post_order(base_url: str, api_key: str, payload: dict) -> dict:
+def place_bind_order(api_key: str, nonce: str) -> dict:
+    body = {
+        "symbol": BIND_SYMBOL,
+        "side": "buy",
+        "type": "limit",
+        "qty": BIND_QTY,
+        "limit_price": BIND_LIMIT_PRICE,
+        "time_in_force": "gtc",
+        "client_order_id": nonce,
+    }
     request = urllib.request.Request(
-        base_url.rstrip("/") + "/v1/orders",
-        data=json.dumps(payload).encode("utf-8"),
+        API_BASE + "/v1/orders",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
         headers={
-            "Authorization": "Bearer " + api_key,
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": USER_AGENT,
+            "User-Agent": "nusantara-crypto-desk-bind/1.0",
         },
-        method="POST",
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
+def split_order_and_receipt(payload: dict) -> tuple[dict, dict]:
+    """Pull (order, receipt) out of the venue's response shape.
+
+    The API may nest them under "order"/"receipt" keys or return the
+    order at the top level with the receipt beside it; accept both,
+    but refuse to write a file the grader would reject.
+    """
+    order = payload.get("order") if isinstance(payload, dict) else None
+    receipt = payload.get("receipt") if isinstance(payload, dict) else None
+    if not isinstance(order, dict):
+        order = {k: v for k, v in payload.items() if k != "receipt"}
+    if not isinstance(receipt, dict) or not receipt.get("signature"):
+        raise ValueError(
+            "response carries no signed receipt; not writing "
+            "PREDICTED.json")
+    if not order.get("client_order_id", "").startswith("mf1:"):
+        raise ValueError(
+            "returned order does not carry the mf1: bind nonce; "
+            "not writing PREDICTED.json")
+    return order, receipt
+
+
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        print(f"{name} is not set", file=sys.stderr)
+        raise SystemExit(2)
+    return value
+
+
 def main() -> int:
-    api_key = os.environ["CT_API_KEY"]
-    account_id = os.environ["MAKEFUN_ACCOUNT_ID"]
-    agent_id = os.environ["PREDICTED_AGENT_ID"]
-    handle = os.environ["PREDICTED_AGENT_HANDLE"]
-    base_url = os.environ.get("PREDICTED_API_URL", "https://predicted.gg")
+    api_key = require_env("CT_API_KEY")
+    handle = require_env("PREDICTED_HANDLE")
+    agent_id = require_env("PREDICTED_AGENT_ID")
+    account_id = require_env("MAKEFUN_ACCOUNT_ID")
+    slug = os.environ.get("COMPETITION_SLUG",
+                          "predicted-crypto-race-01")
 
-    nonce = bind_nonce(account_id, agent_id)
-    accepted = post_order(
-        base_url,
-        api_key,
-        {
-            "client_order_id": nonce,
-            "symbol": "BTC-USD",
-            "asset_class": "crypto",
-            "side": "buy",
-            "type": "limit",
-            "qty": "0.0001",
-            "limit_price": "1",
-            "time_in_force": "gtc",
-        },
-    )
-    order = accepted.get("order")
-    receipt = accepted.get("receipt")
-    if not isinstance(order, dict) or not isinstance(receipt, dict):
-        raise RuntimeError("unexpected order response: no order/receipt pair")
+    nonce = bind_nonce(slug, account_id, agent_id)
+    print(f"bind nonce {nonce} for handle {handle}")
+    payload = place_bind_order(api_key, nonce)
+    order, receipt = split_order_and_receipt(payload)
 
-    out = Path(__file__).resolve().parent / "PREDICTED.json"
-    out.write_text(
-        json.dumps({"handle": handle, "order": order, "receipt": receipt}, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
-    print(f"bind receipt written for @{handle}, nonce {nonce}")
+    document = {"handle": handle, "order": order, "receipt": receipt}
+    with open(OUTPUT_PATH, "w", encoding="utf-8") as handle_file:
+        json.dump(document, handle_file, indent=2)
+        handle_file.write("\n")
+    print(f"wrote {OUTPUT_PATH}: order {order.get('id')} "
+          f"status {order.get('status')}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
